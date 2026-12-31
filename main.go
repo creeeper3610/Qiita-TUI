@@ -8,7 +8,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// detectLocalIP は同じLAN内の他デバイスから接続できるIPv4アドレスを自動検出します。
 func detectLocalIP() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -33,7 +32,6 @@ func detectLocalIP() string {
 				continue
 			}
 			s := ip.String()
-			// 192.168.x.x を最優先
 			if len(ip) == 4 && ip[0] == 192 && ip[1] == 168 {
 				return s
 			}
@@ -63,9 +61,11 @@ func main() {
 	m := newModel(cfg, client, server, serverURL)
 	p := tea.NewProgram(
 		m,
-		tea.WithAltScreen(),      // 代替スクリーンバッファー（既存のPowerShellスクロールバーを隠す）
-		tea.WithMouseAllMotion(), // 左クリック・ダブルクリック・ホバー・ドラッグ・ホイール対応
+		tea.WithAltScreen(),
+		tea.WithMouseAllMotion(),
 	)
+	server.SetProgram(p)
+
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "起動エラー: %v\n", err)
 		os.Exit(1)

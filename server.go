@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // ViewServer はLAN上の他デバイスからも利用できるフル機能HTML UI兼ローカルビューアです。
@@ -19,6 +21,7 @@ type ViewServer struct {
 	publicURL string
 	cfg       *AppConfig
 	client    *QiitaClient
+	program   *tea.Program
 
 	mu         sync.RWMutex
 	tab        string // "search", "follows", "stocks", "settings"
@@ -47,6 +50,22 @@ func NewViewServer(addr, publicURL string, cfg *AppConfig, client *QiitaClient) 
 		mode:      ModeKeyword,
 		sortBy:    "relevance",
 		page:      1,
+	}
+}
+
+// SetProgram はWeb側からの操作を即座にTUIへ反映するためのプログラム参照を設定します。
+func (s *ViewServer) SetProgram(p *tea.Program) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.program = p
+}
+
+func (s *ViewServer) notifyTUI(msg tea.Msg) {
+	s.mu.RLock()
+	p := s.program
+	s.mu.RUnlock()
+	if p != nil {
+		go p.Send(msg)
 	}
 }
 
@@ -91,6 +110,18 @@ func (s *ViewServer) sortResultsLocked() {
 		sort.SliceStable(out, func(i, j int) bool {
 			return out[i].CommentsCount > out[j].CommentsCount
 		})
+	default:
+		q := s.query
+		if q != "" {
+			sort.SliceStable(out, func(i, j int) bool {
+				si := relevanceScore(out[i], q)
+				sj := relevanceScore(out[j], q)
+				if si != sj {
+					return si > sj
+				}
+				return out[i].CreatedAt.After(out[j].CreatedAt)
+			})
+		}
 	}
 	s.results = out
 }
@@ -99,6 +130,7 @@ func (s *ViewServer) Start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/search", s.handleSearch)
+	mux.HandleFunc("/trend", s.handleTrend)
 	mux.HandleFunc("/sort", s.handleSort)
 	mux.HandleFunc("/open", s.handleOpen)
 	mux.HandleFunc("/back", s.handleBack)
@@ -183,6 +215,49 @@ func (s *ViewServer) handleSearch(w http.ResponseWriter, r *http.Request) {
 		s.hasNext = len(articles) == 100
 		s.sortResultsLocked()
 	}
+	s.notifyTUI(webSearchSyncMsg{
+		mode:     mode,
+		query:    q,
+		page:     page,
+		articles: append([]Article(nil), s.rawResults...),
+		sortBy:   s.sortBy,
+		errMsg:   s.errMsg,
+		isTrend:  false,
+	})
+	s.redirectHome(w, r)
+}
+
+func (s *ViewServer) handleTrend(w http.ResponseWriter, r *http.Request) {
+	articles, err := s.client.FetchTrend()
+	s.mu.Lock()
+	s.tab = "search"
+	s.article = nil
+	s.query = ""
+	s.page = 1
+	s.hasNext = false
+	s.sortBy = "likes"
+	if err != nil {
+		s.errMsg = err.Error()
+		s.infoMsg = ""
+	} else {
+		s.errMsg = ""
+		s.infoMsg = "直近7日間のトレンドを表示中"
+		s.rawResults = articles
+		s.results = append([]Article(nil), articles...)
+	}
+	resCopy := append([]Article(nil), s.rawResults...)
+	errStr := s.errMsg
+	s.mu.Unlock()
+
+	s.notifyTUI(webSearchSyncMsg{
+		mode:     ModeKeyword,
+		query:    "",
+		page:     1,
+		articles: resCopy,
+		sortBy:   "likes",
+		errMsg:   errStr,
+		isTrend:  true,
+	})
 	s.redirectHome(w, r)
 }
 
@@ -194,7 +269,9 @@ func (s *ViewServer) handleSort(w http.ResponseWriter, r *http.Request) {
 		s.sortBy = by
 		s.sortResultsLocked()
 	}
+	sb := s.sortBy
 	s.mu.Unlock()
+	s.notifyTUI(webStateSyncMsg{sortBy: sb})
 	s.redirectHome(w, r)
 }
 
@@ -298,6 +375,7 @@ func (s *ViewServer) handleStock(w http.ResponseWriter, r *http.Request) {
 			s.errMsg = "ストック保存エラー: " + err.Error()
 			s.mu.Unlock()
 		}
+		s.notifyTUI(webStateSyncMsg{})
 	}
 	s.redirectHome(w, r)
 }
@@ -314,6 +392,7 @@ func (s *ViewServer) handleFollow(w http.ResponseWriter, r *http.Request) {
 			s.errMsg = "フォロー保存エラー: " + err.Error()
 			s.mu.Unlock()
 		}
+		s.notifyTUI(webStateSyncMsg{})
 	}
 	s.redirectHome(w, r)
 }
@@ -325,6 +404,7 @@ func (s *ViewServer) handleUnfollow(w http.ResponseWriter, r *http.Request) {
 		mode = ModeKeyword
 	}
 	_ = s.cfg.RemoveFollow(mode, val)
+	s.notifyTUI(webStateSyncMsg{})
 	s.redirectHome(w, r)
 }
 
@@ -349,6 +429,7 @@ func (s *ViewServer) handleToken(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		}
 	}
+	s.notifyTUI(webStateSyncMsg{})
 	s.redirectHome(w, r)
 }
 
@@ -720,9 +801,10 @@ var indexTmpl = template.Must(template.New("index").Funcs(template.FuncMap{
     <div class="row">
       <div class="tabs">
         <a class="btn {{if eq .Tab "search"}}btn-tab-active{{end}}" href="/tab?name=search">検索結果</a>
-        <a class="btn {{if eq .Tab "follows"}}btn-tab-active{{end}}" href="/tab?name=follows">フォロー({{.FollowCount}})</a>
-        <a class="btn {{if eq .Tab "stocks"}}btn-tab-active{{end}}" href="/tab?name=stocks">ストック({{.StockCount}})</a>
+        <a class="btn {{if eq .Tab "follows"}}btn-tab-active{{end}}" href="/tab?name=follows">フォロー</a>
+        <a class="btn {{if eq .Tab "stocks"}}btn-tab-active{{end}}" href="/tab?name=stocks">ストック</a>
         <a class="btn {{if eq .Tab "settings"}}btn-tab-active{{end}}" href="/tab?name=settings">設定</a>
+        <a class="btn btn-yellow" href="/trend">トレンド</a>
       </div>
       <div class="rate-box" style="color: {{.RateColor}};">
         <span>API(1h): {{.Used}}/{{.Limit}}</span>

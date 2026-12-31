@@ -42,6 +42,7 @@ const (
 	actTabFollows
 	actTabStocks
 	actTabSettings
+	actTrend
 	actQuit
 	actModeKeyword
 	actModeTag
@@ -73,6 +74,7 @@ const (
 	actSaveToken
 	actClearToken
 	actFocusToken
+	actToggleTokenLock
 )
 
 type hitBox struct {
@@ -108,6 +110,29 @@ type commentsLoadedMsg struct {
 }
 
 type scrollTickMsg struct{}
+
+type clockTickMsg time.Time
+
+type webSearchSyncMsg struct {
+	mode     SearchMode
+	query    string
+	page     int
+	articles []Article
+	sortBy   string
+	errMsg   string
+	isTrend  bool
+}
+
+type webStateSyncMsg struct {
+	sortBy string
+}
+
+type imageLoadedMsg struct {
+	itemID string
+	url    string
+	lines  []string
+	err    error
+}
 
 // スタイル定義
 var (
@@ -366,6 +391,11 @@ type model struct {
 	detailComments  []Comment
 	detailCommErr   string
 	loadingComments bool
+	isTrend         bool
+	now             time.Time
+	imageCache      map[string][]string
+	imageErrors     map[string]string
+	tokenLocked     bool
 
 	picker followPicker
 
@@ -430,13 +460,23 @@ func newModel(cfg *AppConfig, client *QiitaClient, server *ViewServer, serverURL
 		hoverX:          -1,
 		hoverY:          -1,
 		detailOriginTab: tabSearch,
+		now:             time.Now(),
+		imageCache:      make(map[string][]string),
+		imageErrors:     make(map[string]string),
+		tokenLocked:     cfg.GetToken() != "",
 	}
 	m.refreshLayout()
 	return m
 }
 
+func clockTickCmd() tea.Cmd {
+	return tea.Tick(1*time.Second, func(t time.Time) tea.Msg {
+		return clockTickMsg(t)
+	})
+}
+
 func (m model) Init() tea.Cmd {
-	return textinput.Blink
+	return tea.Batch(textinput.Blink, clockTickCmd())
 }
 
 func (m *model) headerHeight() int {
@@ -499,6 +539,18 @@ func (m *model) applySort() {
 			return out[i].CommentsCount > out[j].CommentsCount
 		})
 	default:
+		// 関連度順: 本文・タイトル・タグでのキーワード合計出現回数が多い順
+		q := m.lastQuery
+		if q != "" {
+			sort.SliceStable(out, func(i, j int) bool {
+				si := relevanceScore(out[i], q)
+				sj := relevanceScore(out[j], q)
+				if si != sj {
+					return si > sj
+				}
+				return out[i].CreatedAt.After(out[j].CreatedAt)
+			})
+		}
 	}
 	m.displayArticles = out
 }
@@ -520,6 +572,7 @@ func (m *model) startSearch(mode SearchMode, query string, page int) tea.Cmd {
 
 	m.resetSearchCache()
 	m.picker.active = false
+	m.isTrend = false
 	m.loading = true
 	m.errMsg = ""
 	m.modeJustChanged = false
@@ -546,6 +599,70 @@ func (m *model) startSearch(mode SearchMode, query string, page int) tea.Cmd {
 	}
 }
 
+func (m *model) startTrend() tea.Cmd {
+	m.resetSearchCache()
+	m.picker.active = false
+	m.isTrend = true
+	m.loading = true
+	m.errMsg = ""
+	m.modeJustChanged = false
+	m.tab = tabSearch
+	m.viewingDetail = false
+	m.page = 1
+	m.sortBy = sortLikes
+	m.lastQuery = ""
+	m.searchInput.SetValue("")
+	client := m.client
+	return func() tea.Msg {
+		articles, err := client.FetchTrend()
+		return searchResultMsg{
+			articles: articles,
+			page:     1,
+			query:    "",
+			mode:     ModeKeyword,
+			err:      err,
+		}
+	}
+}
+
+func (m *model) fetchArticleImagesCmd(a Article) tea.Cmd {
+	urls := extractImageURLs(a.Body, a.RenderedBody)
+	if len(urls) == 0 {
+		return nil
+	}
+	contentW := m.width - 6
+	if contentW < 20 {
+		contentW = 20
+	}
+	if contentW > 76 {
+		contentW = 76
+	}
+	var cmds []tea.Cmd
+	itemID := a.ID
+	for _, u := range urls {
+		if _, ok := m.imageCache[u]; ok {
+			continue
+		}
+		if _, ok := m.imageErrors[u]; ok {
+			continue
+		}
+		rawURL := u
+		cmds = append(cmds, func() tea.Msg {
+			lines, err := fetchAndRenderImageANSI(rawURL, contentW)
+			return imageLoadedMsg{
+				itemID: itemID,
+				url:    rawURL,
+				lines:  lines,
+				err:    err,
+			}
+		})
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
 func (m *model) openArticle(a Article, origin activeTab) tea.Cmd {
 	if origin == tabSearch {
 		m.listScrollPos = m.targetScroll
@@ -564,7 +681,7 @@ func (m *model) openArticle(a Article, origin activeTab) tea.Cmd {
 	m.targetScroll = 0
 	m.renderArticleMarkdown()
 	m.server.SetArticle(&cp, nil, "")
-	return nil
+	return m.fetchArticleImagesCmd(cp)
 }
 
 func (m *model) openFollowPickerForArticle() {
@@ -778,7 +895,12 @@ func (m *model) switchTab(t activeTab) {
 		m.targetScroll = 0
 	case tabSettings:
 		m.searchInput.Blur()
-		m.tokenInput.Focus()
+		m.tokenLocked = m.cfg.GetToken() != ""
+		if m.tokenLocked {
+			m.tokenInput.Blur()
+		} else {
+			m.tokenInput.Focus()
+		}
 		m.scrollPos = 0
 		m.targetScroll = 0
 	}
@@ -844,7 +966,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.errMsg = ""
 			m.rawArticles = msg.articles
-			m.hasNext = len(msg.articles) == 100
+			m.hasNext = len(msg.articles) == 100 && !m.isTrend
 			m.applySort()
 			m.server.SetSearchResults(m.displayArticles)
 			m.scrollPos = 0
@@ -864,6 +986,68 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.detailCommErr = ""
 				m.server.SetArticle(m.selectedArticle, msg.comments, "")
 			}
+		}
+
+	case clockTickMsg:
+		m.now = time.Time(msg)
+		cmds = append(cmds, clockTickCmd())
+
+	case webSearchSyncMsg:
+		m.loading = false
+		m.tab = tabSearch
+		m.viewingDetail = false
+		m.picker.active = false
+		m.mode = msg.mode
+		m.lastMode = msg.mode
+		m.lastQuery = msg.query
+		m.searchInput.SetValue(msg.query)
+		m.page = msg.page
+		m.isTrend = msg.isTrend
+		switch msg.sortBy {
+		case "newest":
+			m.sortBy = sortNewest
+		case "likes":
+			m.sortBy = sortLikes
+		case "stocks":
+			m.sortBy = sortStocks
+		case "comments":
+			m.sortBy = sortComments
+		default:
+			m.sortBy = sortRelevance
+		}
+		m.errMsg = msg.errMsg
+		if msg.errMsg == "" {
+			m.rawArticles = msg.articles
+			m.hasNext = len(msg.articles) == 100 && !msg.isTrend
+			m.applySort()
+			m.scrollPos = 0
+			m.targetScroll = 0
+			m.listScrollPos = 0
+			m.selectedIndex = -1
+		}
+
+	case webStateSyncMsg:
+		if msg.sortBy != "" {
+			switch msg.sortBy {
+			case "newest":
+				m.sortBy = sortNewest
+			case "likes":
+				m.sortBy = sortLikes
+			case "stocks":
+				m.sortBy = sortStocks
+			case "comments":
+				m.sortBy = sortComments
+			default:
+				m.sortBy = sortRelevance
+			}
+			m.applySort()
+		}
+
+	case imageLoadedMsg:
+		if msg.err != nil {
+			m.imageErrors[msg.url] = msg.err.Error()
+		} else {
+			m.imageCache[msg.url] = msg.lines
 		}
 
 	case scrollTickMsg:
@@ -1006,11 +1190,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "enter":
 			if m.tab == tabSettings && m.tokenInput.Focused() {
-				tok := strings.TrimSpace(m.tokenInput.Value())
-				if err := m.cfg.SetToken(tok); err != nil {
-					m.errMsg = "トークン保存エラー: " + err.Error()
-				} else {
-					m.errMsg = ""
+				if !m.tokenLocked {
+					tok := strings.TrimSpace(m.tokenInput.Value())
+					if err := m.cfg.SetToken(tok); err != nil {
+						m.errMsg = "トークン保存エラー: " + err.Error()
+					} else {
+						m.errMsg = ""
+						if tok != "" {
+							m.tokenLocked = true
+							m.tokenInput.Blur()
+						}
+					}
 				}
 				m.refreshLayout()
 				return m, nil
@@ -1027,7 +1217,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc":
 			if m.searchInput.Focused() {
 				m.searchInput.Blur()
-			} else if m.tokenInput.Focused() {
+			} else if m.tokenInput.Focused() && !m.tokenLocked {
 				m.tokenInput.Blur()
 			} else if m.viewingDetail {
 				m.backFromDetail()
@@ -1080,10 +1270,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.switchTab(tabStocks)
 			case "4":
 				m.switchTab(tabSettings)
+			case "5":
+				cmds = append(cmds, m.startTrend())
 			case "m":
 				m.cycleMode()
 			case "r":
 				m.cycleSort()
+			case "l":
+				if m.tab == tabSettings {
+					m.tokenLocked = !m.tokenLocked
+					if m.tokenLocked {
+						m.tokenInput.Blur()
+					} else {
+						cmds = append(cmds, m.tokenInput.Focus())
+					}
+				}
 			case "[":
 				if m.page > 1 && !m.loading {
 					cmds = append(cmds, m.startSearch(m.lastMode, m.lastQuery, m.page-1))
@@ -1130,9 +1331,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "d":
 				if m.tab == tabSettings {
-					m.tokenInput.SetValue("")
-					_ = m.cfg.SetToken("")
-					m.errMsg = ""
+					if !m.tokenLocked {
+						m.tokenInput.SetValue("")
+						_ = m.cfg.SetToken("")
+						m.errMsg = ""
+					}
 				} else if m.tab == tabFollows {
 					items := m.orderedFollows()
 					if m.followSelIndex >= 0 && m.followSelIndex < len(items) {
@@ -1287,6 +1490,8 @@ func (m *model) handleLeftClick(x, y int) tea.Cmd {
 		m.lastClickTime = now
 
 		switch hb.kind {
+		case actTrend:
+			return m.startTrend()
 		case actQuit:
 			return tea.Quit
 		case actTabSearch:
@@ -1451,20 +1656,37 @@ func (m *model) handleLeftClick(x, y int) tea.Cmd {
 			if hb.index >= 0 && hb.index < len(stocks) {
 				_, _ = m.cfg.ToggleStock(stocks[hb.index].Article)
 			}
-		case actFocusToken:
-			m.searchInput.Blur()
-			return m.tokenInput.Focus()
-		case actSaveToken:
-			tok := strings.TrimSpace(m.tokenInput.Value())
-			if err := m.cfg.SetToken(tok); err != nil {
-				m.errMsg = "トークン保存エラー: " + err.Error()
+		case actToggleTokenLock:
+			m.tokenLocked = !m.tokenLocked
+			if m.tokenLocked {
+				m.tokenInput.Blur()
 			} else {
-				m.errMsg = ""
+				return m.tokenInput.Focus()
+			}
+		case actFocusToken:
+			if !m.tokenLocked {
+				m.searchInput.Blur()
+				return m.tokenInput.Focus()
+			}
+		case actSaveToken:
+			if !m.tokenLocked {
+				tok := strings.TrimSpace(m.tokenInput.Value())
+				if err := m.cfg.SetToken(tok); err != nil {
+					m.errMsg = "トークン保存エラー: " + err.Error()
+				} else {
+					m.errMsg = ""
+					if tok != "" {
+						m.tokenLocked = true
+						m.tokenInput.Blur()
+					}
+				}
 			}
 		case actClearToken:
-			m.tokenInput.SetValue("")
-			_ = m.cfg.SetToken("")
-			m.errMsg = ""
+			if !m.tokenLocked {
+				m.tokenInput.SetValue("")
+				_ = m.cfg.SetToken("")
+				m.errMsg = ""
+			}
 		}
 		return nil
 	}
@@ -1528,9 +1750,6 @@ func (m *model) refreshLayout() {
 	// ===== 0行目: タブ + q:終了 + APIカラーバー + LAN接続URL =====
 	y := 0
 	x := 0
-	followsCount := len(m.cfg.GetFollows())
-	stocksCount := len(m.cfg.GetStocks())
-
 	tabBtn := func(label string, active bool, kind actionKind) string {
 		var s string
 		if active {
@@ -1544,18 +1763,20 @@ func (m *model) refreshLayout() {
 	}
 
 	line0 := ""
-	line0 += tabBtn("1:検索結果", m.tab == tabSearch, actTabSearch)
-	line0 += tabBtn(fmt.Sprintf("2:フォロー(%d)", followsCount), m.tab == tabFollows, actTabFollows)
-	line0 += tabBtn(fmt.Sprintf("3:ストック(%d)", stocksCount), m.tab == tabStocks, actTabStocks)
+	line0 += tabBtn("1:検索結果", m.tab == tabSearch && !m.isTrend, actTabSearch)
+	line0 += tabBtn("2:フォロー", m.tab == tabFollows, actTabFollows)
+	line0 += tabBtn("3:ストック", m.tab == tabStocks, actTabStocks)
 	line0 += tabBtn("4:設定", m.tab == tabSettings, actTabSettings)
+	line0 += tabBtn("5:トレンド", m.tab == tabSearch && m.isTrend, actTrend)
 	line0 += tabBtn("q:終了", false, actQuit)
 
+	// 右上に必ずLAN IP:ポートのURLを表示する（幅が足りない場合はAPIバーを省略）
+	urlHint := styleTitle.Render(m.serverURL)
 	usageBadge := m.renderUsageBadge()
-	urlHint := styleHint.Render(m.serverURL)
 	rightSide := usageBadge + "  " + urlHint
 	pad0 := m.width - lipgloss.Width(line0) - lipgloss.Width(rightSide) - 1
 	if pad0 < 1 {
-		rightSide = usageBadge
+		rightSide = urlHint
 		pad0 = m.width - lipgloss.Width(line0) - lipgloss.Width(rightSide) - 1
 	}
 	if pad0 < 0 {
@@ -1580,7 +1801,15 @@ func (m *model) refreshLayout() {
 	midBorder := styleSearchBorder.Render("│")
 	rightBorder := styleSearchBorder.Render("│")
 	btnCell := styleSearchBtnText.Render(" 検索 ")
-	searchHint := "  " + styleHint.Render("/:検索窓を選択")
+	_, _, resetAt := m.cfg.UsageSnapshot()
+	clockText := "  " + m.now.In(jstZone).Format("15:04:05")
+	if !resetAt.IsZero() && resetAt.After(m.now) {
+		rem := resetAt.Sub(m.now).Round(time.Second)
+		mins := int(rem.Minutes())
+		secs := int(rem.Seconds()) % 60
+		clockText += fmt.Sprintf(" (API更新 %s / 残り %02d:%02d)", resetAt.In(jstZone).Format("15:04"), mins, secs)
+	}
+	searchHint := "  " + styleHint.Render("/:検索窓を選択") + styleMeta.Render(clockText)
 	midLine := leftBorder + " " + inpView + strings.Repeat(" ", inpPad) + midBorder + btnCell + rightBorder + searchHint
 
 	boxes = append(boxes, hitBox{
@@ -1671,8 +1900,14 @@ func (m *model) refreshLayout() {
 		line6 = styleStat.Render("取得中...")
 	} else if m.tab == tabSearch && !m.viewingDetail && len(m.displayArticles) > 0 {
 		dr := FormatDateRange(m.displayArticles)
+		prefix := ""
+		if m.isTrend {
+			prefix = "【トレンド(直近7日・いいね順)】 "
+		}
 		if dr != "" {
-			line6 = styleMeta.Render(fmt.Sprintf("表示中の%d件: %s", len(m.displayArticles), dr))
+			line6 = styleMeta.Render(fmt.Sprintf("%s表示中の%d件: %s", prefix, len(m.displayArticles), dr))
+		} else if m.isTrend {
+			line6 = styleMeta.Render(prefix)
 		}
 	} else if m.viewingDetail && m.selectedArticle != nil {
 		line6 = styleMeta.Render("ブラウザ閲覧: " + m.serverURL)
@@ -1701,14 +1936,18 @@ func (m *model) refreshLayout() {
 		btn := btnStyle.Render(btnLabel)
 		btnW := lipgloss.Width(btn)
 
-		maxTitleW := contentW - btnW - 4
-		if maxTitleW < 10 {
-			maxTitleW = 10
+		maxTitleW := contentW - btnW - 6
+		if maxTitleW < 8 {
+			maxTitleW = 8
 		}
 		titleTxt := runewidth.Truncate(a.Title, maxTitleW, "…")
+		for lipgloss.Width(titleTxt) > maxTitleW && len([]rune(titleTxt)) > 1 {
+			rs := []rune(titleTxt)
+			titleTxt = string(rs[:len(rs)-1])
+		}
 		lead := bgStyle(colorTitle, false, hl).Render("  ")
 		titleStyled := bgStyle(colorTitle, true, hl).Render(titleTxt)
-		gapW := contentW - 2 - lipgloss.Width(titleTxt) - btnW
+		gapW := contentW - 2 - lipgloss.Width(titleStyled) - btnW
 		if gapW < 1 {
 			gapW = 1
 		}
@@ -1862,22 +2101,45 @@ func (m *model) refreshLayout() {
 	case tabSettings:
 		vlines = append(vlines, vLine{text: styleTitle.Render("  Qiita アクセストークン設定"), groupID: -1})
 		vlines = append(vlines, vLine{text: styleMeta.Render("  保存先: " + m.cfg.ConfigPath()), groupID: -1})
+		if m.tokenLocked {
+			vlines = append(vlines, vLine{text: styleStat.Render("  状態: ロック中（誤入力を防ぐため編集・削除を無効化しています）"), groupID: -1})
+		} else {
+			vlines = append(vlines, vLine{text: styleTag.Render("  状態: ロック解除中（入力して Enter または「保存」を押すと再ロックされます）"), groupID: -1})
+		}
 		vlines = append(vlines, vLine{text: "", groupID: -1})
 
 		var lbInp []hitBox
-		inp := m.tokenInput.View()
-		addBox(&lbInp, 2, 0, inp, actFocusToken, 0, "", "")
-		vlines = append(vlines, vLine{text: "  " + inp, boxes: lbInp, groupID: -1})
+		if m.tokenLocked {
+			masked := "  " + styleMeta.Render("[ロック中] ********************************")
+			vlines = append(vlines, vLine{text: masked, groupID: -1})
+		} else {
+			inp := m.tokenInput.View()
+			addBox(&lbInp, 2, 0, inp, actFocusToken, 0, "", "")
+			vlines = append(vlines, vLine{text: "  " + inp, boxes: lbInp, groupID: -1})
+		}
 		vlines = append(vlines, vLine{text: "", groupID: -1})
 
 		var lbBtn []hitBox
 		bx := 2
-		saveBtn := styleBtnAccent.Render("トークンを保存 (Enter)")
-		bx = addBox(&lbBtn, bx, 0, saveBtn, actSaveToken, 0, "", "")
+		lockLabel := "ロック解除 (l)"
+		lockStyle := styleSortActive
+		if !m.tokenLocked {
+			lockLabel = "ロックする (l)"
+			lockStyle = styleBtn
+		}
+		lockBtn := lockStyle.Render(lockLabel)
+		bx = addBox(&lbBtn, bx, 0, lockBtn, actToggleTokenLock, 0, "", "")
 		bx += 2
-		clrBtn := styleBtnDanger.Render("トークンを削除 (d)")
-		addBox(&lbBtn, bx, 0, clrBtn, actClearToken, 0, "", "")
-		vlines = append(vlines, vLine{text: "  " + saveBtn + "  " + clrBtn, boxes: lbBtn, groupID: -1})
+		lineBtns := "  " + lockBtn
+		if !m.tokenLocked {
+			saveBtn := styleBtnAccent.Render("トークンを保存 (Enter)")
+			bx = addBox(&lbBtn, bx, 0, saveBtn, actSaveToken, 0, "", "")
+			bx += 2
+			clrBtn := styleBtnDanger.Render("トークンを削除 (d)")
+			addBox(&lbBtn, bx, 0, clrBtn, actClearToken, 0, "", "")
+			lineBtns += "  " + saveBtn + "  " + clrBtn
+		}
+		vlines = append(vlines, vLine{text: lineBtns, boxes: lbBtn, groupID: -1})
 		vlines = append(vlines, vLine{text: "", groupID: -1})
 		vlines = append(vlines, vLine{text: styleMeta.Render("  ※ トークンがあるとAPI上限が 60回/時 → 1000回/時 になります。"), groupID: -1})
 		vlines = append(vlines, vLine{text: styleMeta.Render("  ※ 1時間あたりの使用回数・フォロー・ストックも上記ファイルに自動保存されます。"), groupID: -1})
@@ -2129,8 +2391,62 @@ func (m *model) buildDetailLines(contentW int) []vLine {
 	}
 	out = append(out, mk(styleMeta.Render("  "+strings.Repeat("─", contentW-4)), nil))
 
+	imgURLs := extractImageURLs(a.Body, a.RenderedBody)
+	shownURLs := make(map[string]bool)
+
 	for _, dl := range m.renderedDetail {
 		out = append(out, mk(dl, nil))
+		// glamour が描画した画像リンク行の直後にカラー画像をインライン展開
+		for _, u := range imgURLs {
+			if shownURLs[u] {
+				continue
+			}
+			// 折り返しされても一致するよう先頭部分でも判定
+			key := u
+			if len(key) > 36 {
+				key = key[:36]
+			}
+			if strings.Contains(dl, key) {
+				shownURLs[u] = true
+				if lines, ok := m.imageCache[u]; ok {
+					for _, il := range lines {
+						out = append(out, mk("  "+il, nil))
+					}
+					out = append(out, mk("", nil))
+				} else if errStr, ok := m.imageErrors[u]; ok {
+					out = append(out, mk(styleError.Render("    [画像エラー: "+runewidth.Truncate(errStr, contentW-16, "…")+"]"), nil))
+				} else {
+					out = append(out, mk(styleMeta.Render("    [画像読込中...]"), nil))
+				}
+			}
+		}
+	}
+
+	// 本文中でマッチしなかった残り画像（HTML imgなど）も末尾に必ず描画
+	remaining := 0
+	for _, u := range imgURLs {
+		if !shownURLs[u] {
+			remaining++
+		}
+	}
+	if remaining > 0 {
+		out = append(out, mk("", nil))
+		out = append(out, mk(styleTitle.Render(fmt.Sprintf("  記事内画像 (%d件)", remaining)), nil))
+		for _, u := range imgURLs {
+			if shownURLs[u] {
+				continue
+			}
+			if lines, ok := m.imageCache[u]; ok {
+				for _, il := range lines {
+					out = append(out, mk("  "+il, nil))
+				}
+				out = append(out, mk("", nil))
+			} else if errStr, ok := m.imageErrors[u]; ok {
+				out = append(out, mk(styleError.Render("    画像エラー: "+runewidth.Truncate(errStr, contentW-16, "…")), nil))
+			} else {
+				out = append(out, mk(styleMeta.Render("    画像読込中..."), nil))
+			}
+		}
 	}
 
 	if len(m.detailComments) > 0 {
