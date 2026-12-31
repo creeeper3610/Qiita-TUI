@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -71,7 +72,6 @@ func buildQuery(mode SearchMode, raw string) string {
 	}
 	switch mode {
 	case ModeTag:
-		// 複数タグがスペース区切りの場合はそれぞれ tag: を付与
 		parts := strings.Fields(q)
 		for i, p := range parts {
 			if !strings.HasPrefix(p, "tag:") {
@@ -105,7 +105,6 @@ func (c *QiitaClient) doGet(endpoint string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	// レート制限ヘッダーを記録
 	limit, errL := strconv.Atoi(resp.Header.Get("Rate-Limit"))
 	rem, errR := strconv.Atoi(resp.Header.Get("Rate-Remaining"))
 	resetUnix, _ := strconv.ParseInt(resp.Header.Get("Rate-Reset"), 10, 64)
@@ -159,6 +158,37 @@ func (c *QiitaClient) SearchItems(mode SearchMode, query string, page int) ([]Ar
 	return articles, nil
 }
 
+// FetchTrend は直近7日間の人気記事（いいね数順）をトレンドとして取得します。
+func (c *QiitaClient) FetchTrend() ([]Article, error) {
+	jst := time.FixedZone("JST", 9*3600)
+	since := time.Now().In(jst).AddDate(0, 0, -7).Format("2006-01-02")
+	u, err := url.Parse(qiitaAPIBase + "/items")
+	if err != nil {
+		return nil, err
+	}
+	params := url.Values{}
+	params.Set("page", "1")
+	params.Set("per_page", "100")
+	params.Set("query", "created:>="+since)
+	u.RawQuery = params.Encode()
+
+	data, err := c.doGet(u.String())
+	if err != nil {
+		return nil, err
+	}
+	var articles []Article
+	if err := json.Unmarshal(data, &articles); err != nil {
+		return nil, fmt.Errorf("トレンド解析エラー: %w", err)
+	}
+	sort.SliceStable(articles, func(i, j int) bool {
+		if articles[i].LikesCount != articles[j].LikesCount {
+			return articles[i].LikesCount > articles[j].LikesCount
+		}
+		return articles[i].CreatedAt.After(articles[j].CreatedAt)
+	})
+	return articles, nil
+}
+
 // FetchComments は記事IDに紐づくコメント一覧を取得します。
 func (c *QiitaClient) FetchComments(itemID string) ([]Comment, error) {
 	if itemID == "" {
@@ -176,7 +206,7 @@ func (c *QiitaClient) FetchComments(itemID string) ([]Comment, error) {
 	return comments, nil
 }
 
-// FormatDateRange は記事一覧の作成日の最古〜最新を「YYYY年MM月DD日 〜 YYYY年MM月DD日」形式で返します。
+// FormatDateRange は記事一覧の作成日を新しい順（最新 〜 最古）で返します。
 func FormatDateRange(articles []Article) string {
 	if len(articles) == 0 {
 		return ""
@@ -198,5 +228,5 @@ func FormatDateRange(articles []Article) string {
 		return ""
 	}
 	jst := time.FixedZone("JST", 9*3600)
-	return fmt.Sprintf("%s 〜 %s", minT.In(jst).Format("2006年01月02日"), maxT.In(jst).Format("2006年01月02日"))
+	return fmt.Sprintf("%s 〜 %s", maxT.In(jst).Format("2006年01月02日"), minT.In(jst).Format("2006年01月02日"))
 }
