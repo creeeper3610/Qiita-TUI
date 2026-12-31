@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -41,6 +42,7 @@ const (
 	actTabFollows
 	actTabStocks
 	actTabSettings
+	actQuit
 	actModeKeyword
 	actModeTag
 	actModeUser
@@ -58,6 +60,12 @@ const (
 	actToggleStockArticle
 	actBackToList
 	actLoadComments
+	actOpenFollowPicker
+	actPickerToggleAuthor
+	actPickerToggleTag
+	actPickerToggleAllTags
+	actPickerApply
+	actPickerCancel
 	actFollowSearch
 	actFollowRemove
 	actSelectStockItem
@@ -82,7 +90,7 @@ func (h hitBox) contains(x, y int) bool {
 type vLine struct {
 	text    string
 	boxes   []hitBox
-	groupID int // >=0 なら記事/フォローブロックID
+	groupID int
 }
 
 type searchResultMsg struct {
@@ -103,8 +111,8 @@ type scrollTickMsg struct{}
 
 // スタイル定義
 var (
-	colorHoverBg = lipgloss.Color("#3b4252") // 少し薄い灰色（単一選択ハイライト）
-	colorTitle   = lipgloss.Color("#38bdf8") // タイトルは青色で統一
+	colorHoverBg = lipgloss.Color("#3b4252")
+	colorTitle   = lipgloss.Color("#38bdf8")
 	colorStat    = lipgloss.Color("#fde047")
 	colorTag     = lipgloss.Color("#86efac")
 	colorMeta    = lipgloss.Color("#94a3b8")
@@ -232,10 +240,101 @@ func fillPlain(text string, width int, hl bool) string {
 	return text
 }
 
+// wrapANSI はANSIエスケープシーケンスを壊さず表示幅 maxW 以内で折り返します（スクロールバー貫通防止）。
+func wrapANSI(line string, maxW int) []string {
+	if maxW <= 4 {
+		return []string{line}
+	}
+	if lipgloss.Width(line) <= maxW {
+		return []string{line}
+	}
+
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	activeSGR := ""
+	hasANSI := false
+
+	i := 0
+	for i < len(line) {
+		if line[i] == 0x1b && i+1 < len(line) && line[i+1] == '[' {
+			j := i + 2
+			for j < len(line) && !((line[j] >= 'A' && line[j] <= 'Z') || (line[j] >= 'a' && line[j] <= 'z')) {
+				j++
+			}
+			if j < len(line) {
+				seq := line[i : j+1]
+				cur.WriteString(seq)
+				hasANSI = true
+				if line[j] == 'm' {
+					if seq == "\x1b[0m" || seq == "\x1b[m" {
+						activeSGR = ""
+					} else {
+						activeSGR = seq
+					}
+				}
+				i = j + 1
+				continue
+			}
+		}
+
+		r, size := utf8.DecodeRuneInString(line[i:])
+		rw := runewidth.RuneWidth(r)
+		if curW+rw > maxW && curW > 0 {
+			if hasANSI {
+				cur.WriteString("\x1b[0m")
+			}
+			out = append(out, cur.String())
+			cur.Reset()
+			if activeSGR != "" {
+				cur.WriteString(activeSGR)
+			}
+			curW = 0
+		}
+		cur.WriteRune(r)
+		curW += rw
+		i += size
+	}
+	if cur.Len() > 0 || len(out) == 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+type followPicker struct {
+	active       bool
+	author       string
+	authorPicked bool
+	tags         []string
+	tagPicked    []bool
+	cursor       int // 0=author, 1..len(tags)=tag, len(tags)+1=すべて
+}
+
+func (p *followPicker) allTagsSelected() bool {
+	if len(p.tagPicked) == 0 {
+		return false
+	}
+	for _, b := range p.tagPicked {
+		if !b {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *followPicker) totalItems() int {
+	// 0: 投稿者, 1..N: タグ, N+1: すべて（タグがある場合）
+	if len(p.tags) > 0 {
+		return 1 + len(p.tags) + 1
+	}
+	return 1
+}
+
 type model struct {
-	cfg    *AppConfig
-	client *QiitaClient
-	server *ViewServer
+	cfg       *AppConfig
+	client    *QiitaClient
+	server    *ViewServer
+	serverURL string
 
 	width  int
 	height int
@@ -248,7 +347,6 @@ type model struct {
 	loading bool
 	errMsg  string
 
-	// モード切替直後はEnterで検索実行できるようにするフラグ
 	modeJustChanged bool
 
 	searchInput textinput.Model
@@ -256,13 +354,11 @@ type model struct {
 	lastQuery   string
 	lastMode    SearchMode
 
-	// 検索結果キャッシュ（記事から戻っても再検索しない）
 	rawArticles     []Article
 	displayArticles []Article
 	listScrollPos   float64
 	stockScrollPos  float64
 
-	// 記事詳細表示
 	viewingDetail   bool
 	detailOriginTab activeTab
 	selectedArticle *Article
@@ -271,7 +367,8 @@ type model struct {
 	detailCommErr   string
 	loadingComments bool
 
-	// キーボード選択 vs マウスホバー（常に1つだけハイライト）
+	picker followPicker
+
 	selectedIndex  int
 	stockSelIndex  int
 	followSelIndex int
@@ -279,18 +376,15 @@ type model struct {
 	hoverY         int
 	usingKeyboard  bool
 
-	// ダブルクリック判定
 	lastClickKind  actionKind
 	lastClickIndex int
 	lastClickTime  time.Time
 
-	// スムーススクロール状態
 	scrollPos    float64
 	targetScroll float64
 	maxScroll    int
 	ticking      bool
 
-	// マウスドラッグ状態
 	leftPressed       bool
 	pressX, pressY    int
 	dragMoved         bool
@@ -298,12 +392,11 @@ type model struct {
 	dragStartY        int
 	dragStartScroll   float64
 
-	// 描画キャッシュ & クリック判定領域
 	lastView string
 	hitBoxes []hitBox
 }
 
-func newModel(cfg *AppConfig, client *QiitaClient, server *ViewServer) model {
+func newModel(cfg *AppConfig, client *QiitaClient, server *ViewServer, serverURL string) model {
 	si := textinput.New()
 	si.Placeholder = "Search..."
 	si.CharLimit = 200
@@ -322,6 +415,7 @@ func newModel(cfg *AppConfig, client *QiitaClient, server *ViewServer) model {
 		cfg:             cfg,
 		client:          client,
 		server:          server,
+		serverURL:       serverURL,
 		width:           100,
 		height:          30,
 		tab:             tabSearch,
@@ -346,11 +440,11 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m *model) headerHeight() int {
-	return 7 // タブ(0) + 検索窓枠3行(1,2,3) + モード/ページ/期間(4) + 並び替え(5) + 区切り線(6)
+	return 8 // タブ(0) + 検索窓枠3行(1,2,3) + モード/ページ(4) + 並び替え(5) + 期間/情報(6) + 区切り線(7)
 }
 
 func (m *model) footerHeight() int {
-	return 1 // 下部エラー/操作方法バー
+	return 1 // 最下部エラー専用行
 }
 
 func (m *model) bodyHeight() int {
@@ -425,6 +519,7 @@ func (m *model) startSearch(mode SearchMode, query string, page int) tea.Cmd {
 	}
 
 	m.resetSearchCache()
+	m.picker.active = false
 	m.loading = true
 	m.errMsg = ""
 	m.modeJustChanged = false
@@ -451,7 +546,6 @@ func (m *model) startSearch(mode SearchMode, query string, page int) tea.Cmd {
 	}
 }
 
-// openArticle は記事を開きます。API使用回数が増えないよう、コメントAPIは自動では叩きません。
 func (m *model) openArticle(a Article, origin activeTab) tea.Cmd {
 	if origin == tabSearch {
 		m.listScrollPos = m.targetScroll
@@ -459,6 +553,7 @@ func (m *model) openArticle(a Article, origin activeTab) tea.Cmd {
 		m.stockScrollPos = m.targetScroll
 	}
 	cp := a
+	m.picker.active = false
 	m.detailOriginTab = origin
 	m.selectedArticle = &cp
 	m.viewingDetail = true
@@ -468,9 +563,49 @@ func (m *model) openArticle(a Article, origin activeTab) tea.Cmd {
 	m.scrollPos = 0
 	m.targetScroll = 0
 	m.renderArticleMarkdown()
-	// ローカルサーバーを更新（ブラウザは自動で開かない）
 	m.server.SetArticle(&cp, nil, "")
 	return nil
+}
+
+func (m *model) openFollowPickerForArticle() {
+	if m.selectedArticle == nil {
+		return
+	}
+	var tags []string
+	for _, t := range m.selectedArticle.Tags {
+		tags = append(tags, t.Name)
+	}
+	m.picker = followPicker{
+		active:       true,
+		author:       m.selectedArticle.User.ID,
+		authorPicked: false,
+		tags:         tags,
+		tagPicked:    make([]bool, len(tags)),
+		cursor:       0,
+	}
+}
+
+func (m *model) applyFollowPicker() {
+	if !m.picker.active {
+		return
+	}
+	if m.picker.authorPicked && m.picker.author != "" {
+		if !m.cfg.IsFollowed(ModeUser, m.picker.author) {
+			if _, err := m.cfg.ToggleFollow(ModeUser, m.picker.author); err != nil {
+				m.errMsg = "フォロー保存エラー: " + err.Error()
+			}
+		}
+	}
+	for i, tag := range m.picker.tags {
+		if m.picker.tagPicked[i] && tag != "" {
+			if !m.cfg.IsFollowed(ModeTag, tag) {
+				if _, err := m.cfg.ToggleFollow(ModeTag, tag); err != nil {
+					m.errMsg = "フォロー保存エラー: " + err.Error()
+				}
+			}
+		}
+	}
+	m.picker.active = false
 }
 
 func (m *model) fetchDetailComments() tea.Cmd {
@@ -492,6 +627,7 @@ func (m *model) fetchDetailComments() tea.Cmd {
 }
 
 func (m *model) backFromDetail() {
+	m.picker.active = false
 	m.viewingDetail = false
 	m.tab = m.detailOriginTab
 	if m.tab == tabStocks {
@@ -521,12 +657,17 @@ func (m *model) renderArticleMarkdown() {
 		m.renderedDetail = nil
 		return
 	}
-	wrapWidth := m.width - 8
-	if wrapWidth < 36 {
-		wrapWidth = 36
+	// スクロールバーに絶対当たらない幅でレンダリング
+	contentW := m.width - 4
+	if contentW < 20 {
+		contentW = 20
 	}
-	if wrapWidth > 110 {
-		wrapWidth = 110
+	wrapWidth := contentW - 4
+	if wrapWidth < 20 {
+		wrapWidth = 20
+	}
+	if wrapWidth > 106 {
+		wrapWidth = 106
 	}
 
 	r, err := glamour.NewTermRenderer(
@@ -541,7 +682,12 @@ func (m *model) renderArticleMarkdown() {
 		rendered = m.selectedArticle.Body
 	}
 	rendered = strings.ReplaceAll(rendered, "\r\n", "\n")
-	m.renderedDetail = strings.Split(rendered, "\n")
+
+	var wrapped []string
+	for _, line := range strings.Split(rendered, "\n") {
+		wrapped = append(wrapped, wrapANSI(line, contentW-1)...)
+	}
+	m.renderedDetail = wrapped
 }
 
 func (m *model) scheduleScrollTick() tea.Cmd {
@@ -611,6 +757,7 @@ func (m *model) switchTab(t activeTab) {
 	} else if m.tab == tabStocks && !m.viewingDetail {
 		m.stockScrollPos = m.targetScroll
 	}
+	m.picker.active = false
 	m.tab = t
 	m.viewingDetail = false
 	m.modeJustChanged = false
@@ -732,7 +879,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMsg:
-		// マウスが実際に動いたらマウスホバー優先に切り替え（二重ハイライト防止）
 		if msg.X != m.hoverX || msg.Y != m.hoverY {
 			m.hoverX = msg.X
 			m.hoverY = msg.Y
@@ -818,13 +964,47 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		k := msg.String()
+
+		// フォローピッカー表示中のキー操作
+		if m.picker.active {
+			switch k {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "esc":
+				m.picker.active = false
+			case "enter":
+				m.applyFollowPicker()
+			case "left", "up", "k":
+				if m.picker.cursor > 0 {
+					m.picker.cursor--
+				}
+			case "right", "down", "j", "tab":
+				if m.picker.cursor < m.picker.totalItems()-1 {
+					m.picker.cursor++
+				}
+			case " ":
+				c := m.picker.cursor
+				if c == 0 {
+					m.picker.authorPicked = !m.picker.authorPicked
+				} else if c >= 1 && c <= len(m.picker.tags) {
+					m.picker.tagPicked[c-1] = !m.picker.tagPicked[c-1]
+				} else if c == len(m.picker.tags)+1 && len(m.picker.tags) > 0 {
+					next := !m.picker.allTagsSelected()
+					for i := range m.picker.tagPicked {
+						m.picker.tagPicked[i] = next
+					}
+				}
+			}
+			m.refreshLayout()
+			return m, nil
+		}
+
 		focused := m.searchInput.Focused() || m.tokenInput.Focused()
 
 		switch k {
 		case "ctrl+c":
 			return m, tea.Quit
 		case "enter":
-			// 1. 設定画面のトークン入力中 → 保存
 			if m.tab == tabSettings && m.tokenInput.Focused() {
 				tok := strings.TrimSpace(m.tokenInput.Value())
 				if err := m.cfg.SetToken(tok); err != nil {
@@ -835,13 +1015,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refreshLayout()
 				return m, nil
 			}
-			// 2. 検索窓フォーカス中、またはモード切替直後 → 検索実行
 			if m.searchInput.Focused() || m.modeJustChanged {
 				cmds = append(cmds, m.startSearch(m.mode, m.searchInput.Value(), 1))
 				m.refreshLayout()
 				return m, tea.Batch(cmds...)
 			}
-			// 3. 入力欄外で記事・フォロー選択中 → 開く
 			cmds = append(cmds, m.handleOpenSelected())
 			m.refreshLayout()
 			return m, tea.Batch(cmds...)
@@ -886,7 +1064,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
-		// 入力フォーカスしていない時（キーボード操作）
 		if !focused {
 			switch k {
 			case "q":
@@ -930,7 +1107,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "s":
 				m.handleToggleStockSelected()
 			case "f":
-				if m.tab == tabFollows {
+				if m.viewingDetail && m.selectedArticle != nil {
+					m.openFollowPickerForArticle()
+				} else if m.tab == tabFollows {
 					items := m.orderedFollows()
 					if m.followSelIndex >= 0 && m.followSelIndex < len(items) {
 						f := items[m.followSelIndex]
@@ -971,7 +1150,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
-		// 入力欄へキー送信
 		if m.searchInput.Focused() {
 			var cmd tea.Cmd
 			m.searchInput, cmd = m.searchInput.Update(msg)
@@ -1109,6 +1287,8 @@ func (m *model) handleLeftClick(x, y int) tea.Cmd {
 		m.lastClickTime = now
 
 		switch hb.kind {
+		case actQuit:
+			return tea.Quit
 		case actTabSearch:
 			m.switchTab(tabSearch)
 		case actTabFollows:
@@ -1139,12 +1319,16 @@ func (m *model) handleLeftClick(x, y int) tea.Cmd {
 		case actSearchBtn:
 			return m.startSearch(m.mode, m.searchInput.Value(), 1)
 		case actToggleFollowCurrent:
-			val := strings.TrimSpace(m.searchInput.Value())
-			if val != "" {
-				if _, err := m.cfg.ToggleFollow(m.mode, val); err != nil {
-					m.errMsg = "フォロー保存エラー: " + err.Error()
-				} else {
-					m.errMsg = ""
+			if m.viewingDetail && m.selectedArticle != nil {
+				m.openFollowPickerForArticle()
+			} else {
+				val := strings.TrimSpace(m.searchInput.Value())
+				if val != "" {
+					if _, err := m.cfg.ToggleFollow(m.mode, val); err != nil {
+						m.errMsg = "フォロー保存エラー: " + err.Error()
+					} else {
+						m.errMsg = ""
+					}
 				}
 			}
 		case actSortRelevance:
@@ -1196,7 +1380,6 @@ func (m *model) handleLeftClick(x, y int) tea.Cmd {
 				return m.startSearch(m.lastMode, m.lastQuery, m.page+1)
 			}
 		case actSelectArticle:
-			// 1回クリック＝選択のみ（sキーでストック可能）、ダブルクリック＝開く
 			if hb.index >= 0 && hb.index < len(m.displayArticles) {
 				m.searchInput.Blur()
 				m.tokenInput.Blur()
@@ -1227,12 +1410,33 @@ func (m *model) handleLeftClick(x, y int) tea.Cmd {
 			m.backFromDetail()
 		case actLoadComments:
 			return m.fetchDetailComments()
+		case actOpenFollowPicker:
+			m.openFollowPickerForArticle()
+		case actPickerToggleAuthor:
+			m.picker.cursor = 0
+			m.picker.authorPicked = !m.picker.authorPicked
+		case actPickerToggleTag:
+			if hb.index >= 0 && hb.index < len(m.picker.tagPicked) {
+				m.picker.cursor = 1 + hb.index
+				m.picker.tagPicked[hb.index] = !m.picker.tagPicked[hb.index]
+			}
+		case actPickerToggleAllTags:
+			if len(m.picker.tagPicked) > 0 {
+				m.picker.cursor = len(m.picker.tags) + 1
+				next := !m.picker.allTagsSelected()
+				for i := range m.picker.tagPicked {
+					m.picker.tagPicked[i] = next
+				}
+			}
+		case actPickerApply:
+			m.applyFollowPicker()
+		case actPickerCancel:
+			m.picker.active = false
 		case actFollowSearch:
 			return m.startSearch(hb.mode, hb.value, 1)
 		case actFollowRemove:
 			_ = m.cfg.RemoveFollow(hb.mode, hb.value)
 		case actSelectStockItem:
-			// 1回クリック＝選択のみ、ダブルクリック＝開く
 			stocks := m.cfg.GetStocks()
 			if hb.index >= 0 && hb.index < len(stocks) {
 				m.stockSelIndex = hb.index
@@ -1278,18 +1482,17 @@ func addBox(boxes *[]hitBox, x, y int, text string, kind actionKind, idx int, mo
 	return x + w
 }
 
-// renderUsageBadge は文字化けしない背景色のみのスペースでAPI使用量バーを描画します。
 func (m *model) renderUsageBadge() string {
 	used, limit, resetAt := m.cfg.UsageSnapshot()
 	ratio := 0.0
 	if limit > 0 {
 		ratio = float64(used) / float64(limit)
 	}
-	color := "#22c55e" // 緑 (< 50%)
+	color := "#22c55e"
 	if ratio >= 0.8 {
-		color = "#ef4444" // 赤 (>= 80%)
+		color = "#ef4444"
 	} else if ratio >= 0.5 {
-		color = "#eab308" // 黄 (50%-79%)
+		color = "#eab308"
 	}
 
 	barWidth := 10
@@ -1322,7 +1525,7 @@ func (m *model) refreshLayout() {
 	var boxes []hitBox
 	var headerLines []string
 
-	// ===== 0行目: タブ + APIカラーバー + URL案内 =====
+	// ===== 0行目: タブ + q:終了 + APIカラーバー + LAN接続URL =====
 	y := 0
 	x := 0
 	followsCount := len(m.cfg.GetFollows())
@@ -1345,9 +1548,10 @@ func (m *model) refreshLayout() {
 	line0 += tabBtn(fmt.Sprintf("2:フォロー(%d)", followsCount), m.tab == tabFollows, actTabFollows)
 	line0 += tabBtn(fmt.Sprintf("3:ストック(%d)", stocksCount), m.tab == tabStocks, actTabStocks)
 	line0 += tabBtn("4:設定", m.tab == tabSettings, actTabSettings)
+	line0 += tabBtn("q:終了", false, actQuit)
 
 	usageBadge := m.renderUsageBadge()
-	urlHint := styleHint.Render("http://127.0.0.1:8080/")
+	urlHint := styleHint.Render(m.serverURL)
 	rightSide := usageBadge + "  " + urlHint
 	pad0 := m.width - lipgloss.Width(line0) - lipgloss.Width(rightSide) - 1
 	if pad0 < 1 {
@@ -1361,7 +1565,7 @@ func (m *model) refreshLayout() {
 
 	// ===== 1〜3行目: コンパクトな罫線検索窓 + 検索ボタン + /:検索窓を選択 =====
 	m.updateSearchInputWidth()
-	btnW := 6 // " 検索 "
+	btnW := 6
 	innerW := m.searchBoxInnerWidth()
 
 	topLine := styleSearchBorder.Render("┌" + strings.Repeat("─", innerW) + "┬" + strings.Repeat("─", btnW) + "┐")
@@ -1387,10 +1591,9 @@ func (m *model) refreshLayout() {
 		x1: innerW + 2, y1: 1, x2: innerW + 1 + btnW, y2: 3,
 		kind: actSearchBtn,
 	})
-
 	headerLines = append(headerLines, topLine, midLine, botLine)
 
-	// ===== 4行目: モード(m) + フォロー(f) + ページ移動([ / ]) + 期間表示 =====
+	// ===== 4行目: モード(m) + フォロー(f) + ページ移動([ / ]) =====
 	y = 4
 	x = 0
 	modePrefix := styleMeta.Render("モード(m): ")
@@ -1412,11 +1615,10 @@ func (m *model) refreshLayout() {
 	line4 += modeBtn("タグ", ModeTag, actModeTag)
 	line4 += modeBtn("ユーザー", ModeUser, actModeUser)
 
-	// 未フォロー=灰色、フォロー済=紫色
 	curVal := strings.TrimSpace(m.searchInput.Value())
 	followLabel := "+ フォロー (f)"
 	followStyle := styleBtn
-	if curVal != "" && m.cfg.IsFollowed(m.mode, curVal) {
+	if !m.viewingDetail && curVal != "" && m.cfg.IsFollowed(m.mode, curVal) {
 		followLabel = "フォロー済 (f)"
 		followStyle = styleBtnFollow
 	}
@@ -1436,20 +1638,7 @@ func (m *model) refreshLayout() {
 
 	nextBtn := styleBtn.Render("次へ(]) ▶")
 	x = addBox(&boxes, x, y, nextBtn, actNextPage, 0, "", "")
-	x += 2
-	line4 += nextBtn + "  "
-
-	if m.loading {
-		line4 += styleStat.Render("取得中...")
-	} else if m.tab == tabSearch && len(m.displayArticles) > 0 {
-		dr := FormatDateRange(m.displayArticles)
-		if dr != "" {
-			rem := m.width - x - 1
-			if rem > 10 {
-				line4 += styleMeta.Render(runewidth.Truncate(fmt.Sprintf("表示中の%d件: %s", len(m.displayArticles), dr), rem, "…"))
-			}
-		}
-	}
+	line4 += nextBtn
 	headerLines = append(headerLines, line4)
 
 	// ===== 5行目: 並び替え(r) =====
@@ -1476,14 +1665,27 @@ func (m *model) refreshLayout() {
 	line5 += sortBtn("コメント順", sortComments, actSortComments)
 	headerLines = append(headerLines, line5)
 
-	// ===== 6行目: 区切り線 =====
+	// ===== 6行目: 情報スペース（日付範囲を切らずに表示） =====
+	line6 := ""
+	if m.loading {
+		line6 = styleStat.Render("取得中...")
+	} else if m.tab == tabSearch && !m.viewingDetail && len(m.displayArticles) > 0 {
+		dr := FormatDateRange(m.displayArticles)
+		if dr != "" {
+			line6 = styleMeta.Render(fmt.Sprintf("表示中の%d件: %s", len(m.displayArticles), dr))
+		}
+	} else if m.viewingDetail && m.selectedArticle != nil {
+		line6 = styleMeta.Render("ブラウザ閲覧: " + m.serverURL)
+	}
+	headerLines = append(headerLines, line6)
+
+	// ===== 7行目: 区切り線 =====
 	divW := m.width - 1
 	if divW < 10 {
 		divW = 10
 	}
 	headerLines = append(headerLines, styleMeta.Render(strings.Repeat("─", divW)))
 
-	// 本文幅（右端にスペース1 + スクロールバー1 + 安全余白1 → 折り返し＆右端ゴミ文字ゼロ）
 	contentW := m.width - 4
 	if contentW < 20 {
 		contentW = 20
@@ -1521,7 +1723,8 @@ func (m *model) refreshLayout() {
 			groupID: idx,
 		})
 
-		metaRaw := fmt.Sprintf("    @%s  %s  ♡ %d ⭳%d ↳%d",
+		// ストックアイコンは豆腐回避の ⇓ を使用
+		metaRaw := fmt.Sprintf("    @%s  %s  ♡ %d ⇓%d ↳%d",
 			a.User.ID,
 			a.CreatedAt.In(jstZone).Format("2006年01月02日"),
 			a.LikesCount, a.StocksCount, a.CommentsCount)
@@ -1564,7 +1767,6 @@ func (m *model) refreshLayout() {
 		return bl
 	}
 
-	// 二重ハイライト防止: キーボード使用中はマウスホバーを完全に無視する
 	offsetHint := int(math.Round(m.scrollPos))
 	if offsetHint < 0 {
 		offsetHint = 0
@@ -1584,7 +1786,7 @@ func (m *model) refreshLayout() {
 		follows := m.cfg.GetFollows()
 		if len(follows) == 0 {
 			vlines = append(vlines, vLine{text: styleMeta.Render("  フォロー中のキーワード・タグ・ユーザーはありません。"), groupID: -1})
-			vlines = append(vlines, vLine{text: styleMeta.Render("  検索窓に入力して「+ フォロー (f)」で追加できます。"), groupID: -1})
+			vlines = append(vlines, vLine{text: styleMeta.Render("  検索窓や記事詳細で「+ フォロー (f)」から追加できます。"), groupID: -1})
 		} else {
 			groups := []struct {
 				mode  SearchMode
@@ -1754,6 +1956,13 @@ func (m *model) refreshLayout() {
 				boxes = append(boxes, hb)
 			}
 		}
+		// スクロールバーより右へ文字が出ないよう強制チェック
+		if lipgloss.Width(lineText) > contentW {
+			parts := wrapANSI(lineText, contentW)
+			if len(parts) > 0 {
+				lineText = parts[0]
+			}
+		}
 		visW := lipgloss.Width(lineText)
 		if visW < contentW {
 			lineText += strings.Repeat(" ", contentW-visW)
@@ -1762,23 +1971,106 @@ func (m *model) refreshLayout() {
 		if row >= thumbStart && row < thumbStart+thumbSize {
 			barChar = styleScrollbarThumb.Render("█")
 		}
-		// \x1b[K で行末のゴミ文字（謎の丸など）を確実に消去
 		bodyLines = append(bodyLines, lineText+" "+barChar+"\x1b[K")
 	}
 
-	// ===== 最下部: エラーと操作方法のみ =====
-	var footer string
+	// ===== 最下部: エラー専用行（通常時は何も表示しない） =====
+	footer := "\x1b[K"
 	if m.errMsg != "" {
 		footer = styleError.Render(runewidth.Truncate("エラー: "+m.errMsg, m.width-2, "…")) + "\x1b[K"
-	} else {
-		help := "/:検索窓 m:モード r:並び順 [ ]:ページ ↑↓:選択 Enter/ダブルクリック:開く Esc:戻る s:ストック f:フォロー 1-4:タブ q:終了"
-		footer = styleHint.Render(runewidth.Truncate(help, m.width-2, "…")) + "\x1b[K"
 	}
 
 	all := append(headerLines, bodyLines...)
 	all = append(all, footer)
 	m.hitBoxes = boxes
 	m.lastView = strings.Join(all, "\n")
+}
+
+func (m *model) buildFollowPickerLines(contentW int) []vLine {
+	var out []vLine
+	mk := func(text string, boxes []hitBox) vLine {
+		return vLine{text: text, boxes: boxes, groupID: -1}
+	}
+
+	out = append(out, mk("  "+styleTitle.Render("どれをフォローしますか？（左クリック / ↑↓←→+Space で選択、Enter で保存）"), nil))
+	out = append(out, mk("  "+styleMeta.Render("投稿者"), nil))
+
+	check := func(b bool) string {
+		if b {
+			return "[x]"
+		}
+		return "[ ]"
+	}
+
+	var lbAuth []hitBox
+	authLabel := fmt.Sprintf("%s @%s", check(m.picker.authorPicked), m.picker.author)
+	authStyle := styleBtn
+	if m.picker.authorPicked {
+		authStyle = styleBtnFollow
+	} else if m.picker.cursor == 0 {
+		authStyle = styleSortActive
+	}
+	authBtn := authStyle.Render(authLabel)
+	addBox(&lbAuth, 4, 0, authBtn, actPickerToggleAuthor, 0, ModeUser, m.picker.author)
+	out = append(out, mk("    "+authBtn, lbAuth))
+
+	if len(m.picker.tags) > 0 {
+		out = append(out, mk("  "+styleMeta.Render("タグ"), nil))
+		var lbTags []hitBox
+		tx := 4
+		tagRow := "    "
+		for i, tag := range m.picker.tags {
+			lbl := fmt.Sprintf("%s #%s", check(m.picker.tagPicked[i]), tag)
+			st := styleBtn
+			if m.picker.tagPicked[i] {
+				st = styleBtnFollow
+			} else if m.picker.cursor == 1+i {
+				st = styleSortActive
+			}
+			b := st.Render(lbl)
+			bw := lipgloss.Width(b)
+			if tx+bw > contentW-2 && tx > 4 {
+				out = append(out, mk(tagRow, lbTags))
+				lbTags = nil
+				tx = 4
+				tagRow = "    "
+			}
+			tx = addBox(&lbTags, tx, 0, b, actPickerToggleTag, i, ModeTag, tag)
+			tagRow += b + " "
+			tx++
+		}
+
+		allPicked := m.picker.allTagsSelected()
+		allLbl := fmt.Sprintf("%s すべて", check(allPicked))
+		allSt := styleBtn
+		if allPicked {
+			allSt = styleBtnAccent
+		} else if m.picker.cursor == len(m.picker.tags)+1 {
+			allSt = styleSortActive
+		}
+		allBtn := allSt.Render(allLbl)
+		if tx+lipgloss.Width(allBtn) > contentW-2 && tx > 4 {
+			out = append(out, mk(tagRow, lbTags))
+			lbTags = nil
+			tx = 4
+			tagRow = "    "
+		}
+		addBox(&lbTags, tx, 0, allBtn, actPickerToggleAllTags, 0, "", "")
+		tagRow += allBtn
+		out = append(out, mk(tagRow, lbTags))
+	}
+
+	var lbAct []hitBox
+	ax := 4
+	okBtn := styleBtnAccent.Render("選択したものをフォロー (Enter)")
+	ax = addBox(&lbAct, ax, 0, okBtn, actPickerApply, 0, "", "")
+	ax += 2
+	cancelBtn := styleBtn.Render("キャンセル (Esc)")
+	addBox(&lbAct, ax, 0, cancelBtn, actPickerCancel, 0, "", "")
+	out = append(out, mk("", nil))
+	out = append(out, mk("    "+okBtn+"  "+cancelBtn, lbAct))
+	out = append(out, mk("  "+styleMeta.Render(strings.Repeat("─", contentW-4)), nil))
+	return out
 }
 
 func (m *model) buildDetailLines(contentW int) []vLine {
@@ -1802,7 +2094,11 @@ func (m *model) buildDetailLines(contentW int) []vLine {
 	tx = addBox(&lbTop, tx, 0, stBtn, actToggleStockArticle, -1, "", a.ID)
 	tx += 2
 
-	topLine := "  " + backBtn + "  " + stBtn
+	followBtn := styleBtn.Render("+ フォロー (f)")
+	tx = addBox(&lbTop, tx, 0, followBtn, actOpenFollowPicker, 0, "", "")
+	tx += 2
+
+	topLine := "  " + backBtn + "  " + stBtn + "  " + followBtn
 	if a.CommentsCount > 0 && len(m.detailComments) == 0 {
 		cLabel := fmt.Sprintf("コメント読込 (c) [%d件]", a.CommentsCount)
 		if m.loadingComments {
@@ -1815,8 +2111,12 @@ func (m *model) buildDetailLines(contentW int) []vLine {
 	out = append(out, mk(topLine, lbTop))
 	out = append(out, mk("", nil))
 
+	if m.picker.active {
+		out = append(out, m.buildFollowPickerLines(contentW)...)
+	}
+
 	out = append(out, mk("  "+styleTitle.Render(runewidth.Truncate(a.Title, contentW-4, "…")), nil))
-	meta := fmt.Sprintf("  @%s  作成:%s  ♡ %d ⭳%d ↳%d",
+	meta := fmt.Sprintf("  @%s  作成:%s  ♡ %d ⇓%d ↳%d",
 		a.User.ID, a.CreatedAt.In(jstZone).Format("2006年01月02日 15:04"),
 		a.LikesCount, a.StocksCount, a.CommentsCount)
 	out = append(out, mk(styleStat.Render(runewidth.Truncate(meta, contentW, "…")), nil))
@@ -1839,7 +2139,9 @@ func (m *model) buildDetailLines(contentW int) []vLine {
 		for _, c := range m.detailComments {
 			out = append(out, mk(styleMeta.Render(fmt.Sprintf("  @%s ・ %s", c.User.ID, c.CreatedAt.In(jstZone).Format("2006/01/02 15:04"))), nil))
 			for _, cl := range strings.Split(strings.ReplaceAll(c.Body, "\r\n", "\n"), "\n") {
-				out = append(out, mk("    "+runewidth.Truncate(cl, contentW-6, "…"), nil))
+				for _, wl := range wrapANSI("    "+cl, contentW-2) {
+					out = append(out, mk(wl, nil))
+				}
 			}
 			out = append(out, mk("", nil))
 		}
